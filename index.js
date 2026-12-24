@@ -42,6 +42,7 @@ app.post("/api/payments/stripe/webhook", express.raw({ type: "application/json" 
       { upsert: true },
     );
     await db.collection("orders").updateOne({ _id: orderId, paymentStatus: { $ne: "Paid" } }, { $set: { paymentStatus: "Paid", orderStatus: "Confirmed", updatedAt: new Date() } });
+    await db.collection("carts").deleteOne({ userId: order.customerId });
   } else if (["checkout.session.expired", "checkout.session.async_payment_failed"].includes(event.type)) {
     const session = event.data.object;
     const paymentStatus = event.type === "checkout.session.expired" ? "Cancelled" : "Failed";
@@ -322,8 +323,14 @@ app.get("/api/products", async (req, res, next) => {
     }
     if (req.query.featured === "true") filter.featured = true;
     if (req.query.discounted === "true") filter.$expr = { $gt: ["$originalPrice", "$price"] };
+    const price = {};
+    if (req.query.minPrice) price.$gte = Number(req.query.minPrice) || 0;
+    if (req.query.maxPrice) price.$lte = Number(req.query.maxPrice) || 0;
+    if (Object.keys(price).length) filter.price = price;
+    if (req.query.inStock === "true") filter.stock = { $gt: 0 };
+    const sort = { price_asc: { price: 1 }, price_desc: { price: -1 } }[req.query.sort] || { createdAt: -1 };
     const [items, total] = await Promise.all([
-      db.collection("products").find(filter).sort({ createdAt: -1 }).skip((page - 1) * limit).limit(limit).toArray(),
+      db.collection("products").find(filter).sort(sort).skip((page - 1) * limit).limit(limit).toArray(),
       db.collection("products").countDocuments(filter),
     ]);
     res.json({ items, total, page, pages: Math.ceil(total / limit) });
@@ -491,7 +498,7 @@ app.post("/api/orders", auth(["customer", "admin"]), async (req, res, next) => {
       customerId: req.user.sub,
       customerName: req.user.name,
       items: orderItems,
-      deliveryAddress: { name: String(deliveryAddress.name).trim(), phone: String(deliveryAddress.phone).trim(), address: String(deliveryAddress.address).trim() },
+      deliveryAddress: { name: String(deliveryAddress.name).trim(), phone: String(deliveryAddress.phone).trim(), address: String(deliveryAddress.address).trim(), city: String(deliveryAddress.city || "").trim() },
       subtotal,
       deliveryCharge: 2.5,
       totalAmount: subtotal + 2.5,
@@ -521,7 +528,9 @@ app.post("/api/orders", auth(["customer", "admin"]), async (req, res, next) => {
       if (reserved.length) await db.collection("products").bulkWrite(reserved.map((item) => ({ updateOne: { filter: { _id: item.productId }, update: { $inc: { stock: item.quantity } } } })));
       throw error;
     }
-    await db.collection("carts").deleteOne({ userId: req.user.sub });
+    if (paymentMethod === "Cash on Delivery") {
+      await db.collection("carts").deleteOne({ userId: req.user.sub });
+    }
     res.status(201).json(order);
   } catch (error) { next(error); }
 });
@@ -560,9 +569,19 @@ app.patch("/api/orders/:id/status", auth(["manager", "admin", "customer"]), asyn
       return res.json({ message: "Store order status updated", orderStatus: req.body.orderStatus });
     }
     if (req.user.role === "customer") {
-      if (order.orderStatus !== "Pending" || !["Unpaid", "Failed", "Cancelled"].includes(order.paymentStatus)) return res.status(409).json({ message: "Only pending orders without an active payment can be cancelled" });
-      const updated = await db.collection("orders").updateOne({ _id: id, customerId: req.user.sub, orderStatus: "Pending", paymentStatus: { $in: ["Unpaid", "Failed", "Cancelled"] } }, { $set: { orderStatus: "Cancelled", updatedAt: new Date() } });
-      if (!updated.modifiedCount) return res.status(409).json({ message: "Order status changed; refresh and try again" });
+      if (order.orderStatus !== "Pending" || !["Unpaid", "Failed", "Cancelled", "Payment Pending"].includes(order.paymentStatus)) return res.status(409).json({ message: "This order cannot be cancelled" });
+      if (order.paymentStatus === "Payment Pending") {
+        const payment = await db.collection("transactions").findOne({ orderId: id, provider: "Stripe" });
+        if (!stripe || !payment) return res.status(409).json({ message: "Payment is still processing" });
+        try {
+          await stripe.checkout.sessions.expire(payment.transactionId);
+        } catch {
+          return res.status(409).json({ message: "Payment session can no longer be cancelled" });
+        }
+      }
+      // The Stripe "expired" webhook may already have cancelled the order, so "Cancelled" is accepted too.
+      const updated = await db.collection("orders").updateOne({ _id: id, customerId: req.user.sub, orderStatus: { $in: ["Pending", "Cancelled"] }, paymentStatus: { $in: ["Unpaid", "Failed", "Cancelled", "Payment Pending"] } }, { $set: { orderStatus: "Cancelled", paymentStatus: "Cancelled", updatedAt: new Date() } });
+      if (!updated.matchedCount && !updated.modifiedCount) return res.status(409).json({ message: "Order status changed; refresh and try again" });
       await releaseOrderStock(id);
       await db.collection("transactions").updateMany({ orderId: id, paymentStatus: "Unpaid" }, { $set: { paymentStatus: "Cancelled", updatedAt: new Date() } });
       return res.json({ message: "Order cancelled" });
@@ -771,6 +790,7 @@ app.get("/api/payments/stripe/session/:sessionId", auth(["customer", "admin"]), 
     if (session.payment_status === "paid") {
       await db.collection("transactions").updateOne({ transactionId: session.id }, { $set: { paymentStatus: "Paid", stripePaymentIntentId: session.payment_intent, updatedAt: new Date() } });
       await db.collection("orders").updateOne({ _id: order._id }, { $set: { paymentStatus: "Paid", orderStatus: "Confirmed", updatedAt: new Date() } });
+      await db.collection("carts").deleteOne({ userId: req.user.sub });
     }
     res.json({ orderId: String(order._id), paymentStatus: session.payment_status === "paid" ? "Paid" : order.paymentStatus, orderStatus: order.orderStatus, sessionStatus: session.status });
   } catch (error) { next(error); }
@@ -813,7 +833,7 @@ ${history ? `Recent conversation:\n${history}\n\n` : ""}Keep the answer concise 
       signal: AbortSignal.timeout(15000),
     });
     if (!response.ok) {
-      return res.status(502).json({ message: "AI service is temporarily unavailable" });
+      return res.status(response.status === 429 ? 429 : 502).json({ message: "AI service is temporarily unavailable" });
     }
     const data = await response.json();
     res.json({
