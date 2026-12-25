@@ -18,8 +18,38 @@ const stripeCurrency = String(process.env.STRIPE_CURRENCY || "usd").toLowerCase(
 if (!process.env.MONGODB_URI) throw new Error("MONGODB_URI is required");
 if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) throw new Error("JWT_SECRET must be set to at least 32 characters");
 
+// ---------- Database (lazy connection, works on Vercel and locally) ----------
+let db;
+let dbReady;
+const mongoClient = new MongoClient(process.env.MONGODB_URI);
+
+async function connectDatabase() {
+  await mongoClient.connect();
+  db = mongoClient.db(process.env.DB_NAME || "greenbasket");
+  await Promise.all([
+    db.collection("users").createIndex({ email: 1 }, { unique: true }),
+    db.collection("products").createIndex({ name: "text", category: "text", description: "text" }),
+    db.collection("stores").createIndex({ name: 1 }, { unique: true }),
+  ]);
+  console.log("Connected to MongoDB");
+}
+
+function ensureDatabase() {
+  if (db) return Promise.resolve();
+  dbReady ??= connectDatabase().catch((error) => {
+    dbReady = undefined;
+    throw error;
+  });
+  return dbReady;
+}
+
 app.use(cors({ origin: allowedOrigins, credentials: true }));
 app.post("/api/payments/stripe/webhook", express.raw({ type: "application/json" }), async (req, res) => {
+  try {
+    await ensureDatabase();
+  } catch {
+    return res.status(500).send("Database unavailable");
+  }
   if (!stripe || !process.env.STRIPE_WEBHOOK_SECRET) return res.status(503).send("Stripe is not configured");
   let event;
   try {
@@ -57,19 +87,15 @@ app.post("/api/payments/stripe/webhook", express.raw({ type: "application/json" 
 });
 app.use(express.json({ limit: "3mb" }));
 
-let db;
-const mongoClient = new MongoClient(process.env.MONGODB_URI);
-
-async function connectDatabase() {
-  await mongoClient.connect();
-  db = mongoClient.db(process.env.DB_NAME || "greenbasket");
-  await Promise.all([
-    db.collection("users").createIndex({ email: 1 }, { unique: true }),
-    db.collection("products").createIndex({ name: "text", category: "text", description: "text" }),
-    db.collection("stores").createIndex({ name: 1 }, { unique: true }),
-  ]);
-  console.log("Connected to MongoDB");
-}
+// Make sure the database is connected before every normal request
+app.use(async (_req, _res, next) => {
+  try {
+    await ensureDatabase();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
 
 function hashPassword(password) {
   const salt = crypto.randomBytes(16).toString("hex");
@@ -853,11 +879,17 @@ export { app };
 export function setDatabaseForTests(database) { db = database; }
 export { releaseOrderStock };
 
-if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1])) {
-  connectDatabase()
+// Local development: start a normal server. On Vercel this block is skipped
+// and Vercel uses the default export below.
+const isDirectRun = process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1]);
+
+if (isDirectRun) {
+  ensureDatabase()
     .then(() => app.listen(port, () => console.log(`GreenBasket API running on port ${port}`)))
     .catch((error) => {
       console.error("Failed to start GreenBasket API:", error.message);
       process.exit(1);
     });
 }
+
+export default app;
