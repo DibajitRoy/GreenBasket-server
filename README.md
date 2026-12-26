@@ -1,22 +1,75 @@
-# GreenBasket Server
+# GreenBasket API Server
 
-Express and MongoDB API for GreenBasket.
+Express API for GreenBasket, a grocery marketplace and delivery system. It uses MongoDB for users, stores, products, carts, orders and transactions.
 
-## Environment
+**Live API:** https://green-basket-server-theta.vercel.app  
+**Live site:** https://green-basket-client-pi.vercel.app  
 
-Copy `.env.example` to `.env` and set private values. The server requires `MONGODB_URI` and a `JWT_SECRET` of at least 32 characters. Generate one with `node -e "console.log(require('node:crypto').randomBytes(64).toString('hex'))"`.
+## Key features
 
-Manager registrations are created inactive. An admin creates a store, then assigns the manager with `PATCH /api/admin/managers/:id/assign-store` and `{ "storeId": "..." }`. Only active, assigned managers can use manager features.
+- JWT authentication, Google sign-in and password reset
+- Role-based access for customers, store managers and admins
+- Managers can only access their assigned store
+- Product search, filtering, sorting and pagination
+- Server-side price calculation and stock reservation
+- Stripe Checkout with signed webhooks, and Cash on Delivery
+- Dashboard statistics
+- Gemini AI grocery assistant
 
-Product uploads use Cloudinary when its three credentials are configured. Upload a base64 data URL to `POST /api/uploads/product-image` with an authenticated manager or admin token.
+## npm packages used
 
-Stripe payment status is finalized by the signed webhook at `/api/payments/stripe/webhook`. Configure that URL in Stripe and set `STRIPE_WEBHOOK_SECRET`. Client redirects do not mark orders paid. Set `STRIPE_CURRENCY` to a currency enabled for your Stripe account.
+express, mongodb, jsonwebtoken, stripe, cors, dotenv, nodemon (development)
 
-## Run
+## Run locally
 
 ```bash
 npm install
 npm run dev
 ```
 
-Seed the demo stores and products with `npm run products:seed`. The seed script assigns each product a store ID so managers can be assigned to those stores.
+The API runs on http://localhost:5000. Run tests with `npm test`.
+
+## Environment variables
+
+Create a `.env` file. Never commit it.
+
+| Variable | Purpose |
+|---|---|
+| `MONGODB_URI` | MongoDB connection string (required) |
+| `JWT_SECRET` | At least 32 characters (required) |
+| `DB_NAME` | Defaults to `greenbasket` |
+| `CLIENT_URL` | Allowed frontend origins, comma separated |
+| `PORT` | Defaults to 5000 |
+| `GOOGLE_CLIENT_ID` | Google sign-in verification |
+| `STRIPE_SECRET_KEY`, `STRIPE_WEBHOOK_SECRET`, `STRIPE_CURRENCY` | Payments |
+| `GEMINI_API_KEY`, `GEMINI_MODEL` | AI assistant |
+| `CLOUDINARY_CLOUD_NAME`, `CLOUDINARY_API_KEY`, `CLOUDINARY_API_SECRET` | Product image upload |
+| `RESEND_API_KEY`, `RESEND_FROM` | Password reset email |
+
+## Main API routes
+
+| Route | Purpose |
+|---|---|
+| `/api/auth/*` | Register, login, Google, password reset, profile |
+| `/api/products` | Browse and manage products |
+| `/api/manager/products` | Products of the manager's store |
+| `/api/cart` | Customer cart |
+| `/api/orders` | Place, view and update orders |
+| `/api/admin/*` | Managers and stores |
+| `/api/dashboard/:role` | Dashboard statistics |
+| `/api/transactions` | Payment transactions |
+| `/api/payments/stripe/*` | Checkout and webhook (`/api/payments/stripe/webhook`) |
+| `/api/ai/chat` | AI assistant |
+
+## Admin account
+
+Public registration cannot create an admin. Set `ADMIN_EMAIL`, `ADMIN_PASSWORD` and `ADMIN_NAME` in your local `.env`, then run:
+
+```bash
+npm run admin:create
+```
+
+## Repositories
+
+- Client: https://github.com/DibajitRoy/GreenBasket-client
+- Server: https://github.com/DibajitRoy/GreenBasket-server
